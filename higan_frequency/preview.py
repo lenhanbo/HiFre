@@ -23,6 +23,16 @@ def _display_image(tensor: torch.Tensor, width: int) -> Image.Image:
     return Image.fromarray(pixels, mode="L")
 
 
+def _display_frequency_mask(mask: torch.Tensor, branch: int) -> Image.Image:
+    """Render one learned mask with DC shifted to the image centre."""
+    if mask.ndim != 3 or mask.shape[0] != 2:
+        raise ValueError("frequency mask must have shape [2, height, valid_width]")
+    shifted = torch.fft.fftshift(
+        mask.detach().float().cpu()[int(branch)], dim=(-2, -1)).clamp(0, 1)
+    pixels = (shifted * 255.0).round().byte().contiguous().numpy()
+    return Image.fromarray(pixels, mode="L")
+
+
 def _text_width(draw: ImageDraw.ImageDraw, value: str, font) -> int:
     box = draw.textbbox((0, 0), value, font=font)
     return int(box[2] - box[0])
@@ -34,8 +44,11 @@ def save_preview(reference: torch.Tensor, reference_lengths: torch.Tensor,
                  reference_texts: Sequence[str], query_texts: Sequence[str],
                  path: str | Path, max_items: int = 16,
                  writer_ids: Sequence[int | str] | None = None,
-                 header: str = "", metadata: dict | None = None) -> Path:
-    """Save an annotated reference/random/frequency-guided comparison panel."""
+                 header: str = "", metadata: dict | None = None,
+                 frequency_low: torch.Tensor | None = None,
+                 frequency_high: torch.Tensor | None = None,
+                 frequency_masks: Sequence[torch.Tensor] | None = None) -> Path:
+    """Save generated samples and optional learned frequency-gate diagnostics."""
     count = min(max_items, len(reference), len(reference_texts), len(query_texts))
     if count <= 0:
         raise ValueError("Preview batch is empty")
@@ -45,16 +58,46 @@ def save_preview(reference: torch.Tensor, reference_lengths: torch.Tensor,
     groups = [
         [_display_image(reference[index], int(reference_lengths[index]))
          for index in range(count)],
+    ]
+    titles = ["REAL STYLE REFERENCE"]
+    gate_inputs = (frequency_low, frequency_high, frequency_masks)
+    has_gate_preview = all(value is not None for value in gate_inputs)
+    if any(value is not None for value in gate_inputs) and not has_gate_preview:
+        raise ValueError(
+            "frequency_low, frequency_high, and frequency_masks must be provided together")
+    if has_gate_preview:
+        assert frequency_low is not None
+        assert frequency_high is not None
+        assert frequency_masks is not None
+        if (len(frequency_low) < count or len(frequency_high) < count
+                or len(frequency_masks) < count):
+            raise ValueError("frequency gate preview does not cover every preview row")
+        groups.extend([
+            [_display_frequency_mask(frequency_masks[index], 0)
+             for index in range(count)],
+            [_display_image(frequency_low[index], int(reference_lengths[index]))
+             for index in range(count)],
+            [_display_frequency_mask(frequency_masks[index], 1)
+             for index in range(count)],
+            [_display_image(frequency_high[index], int(reference_lengths[index]))
+             for index in range(count)],
+        ])
+        titles.extend([
+            "LOW SOFTMAX MASK (FFT SHIFTED)",
+            "LOW BRANCH AFTER IFFT",
+            "HIGH SOFTMAX MASK (FFT SHIFTED)",
+            "HIGH BRANCH AFTER IFFT",
+        ])
+    groups.extend([
         [_display_image(random_style[index], int(generated_lengths[index]))
          for index in range(count)],
         [_display_image(frequency_style[index], int(generated_lengths[index]))
          for index in range(count)],
-    ]
-    titles = [
-        "REAL STYLE REFERENCE",
+    ])
+    titles.extend([
         "RANDOM STYLE (one shared z)",
         "FUSED MULTIBAND STYLE [noise|fused96]",
-    ]
+    ])
     font = _font()
     scratch = Image.new("L", (1, 1), color=255)
     scratch_draw = ImageDraw.Draw(scratch)
@@ -72,14 +115,25 @@ def save_preview(reference: torch.Tensor, reference_lengths: torch.Tensor,
             f"row={index:02d} | writer_index={writer} | "
             f"reference={reference_text!r} | query={query_text!r} | "
             f"widths={int(reference_lengths[index])}->{int(generated_lengths[index])}")
-        sample_metadata.append({
+        sample = {
             "row": index,
             "writer_index": writer,
             "reference_text": reference_text,
             "query_text": query_text,
             "reference_width": int(reference_lengths[index]),
             "generated_width": int(generated_lengths[index]),
-        })
+        }
+        if has_gate_preview:
+            assert frequency_masks is not None
+            mask = frequency_masks[index].detach().float().cpu()
+            sample["frequency_gate"] = {
+                "mask_shape": list(mask.shape),
+                "low_mean": float(mask[0].mean()),
+                "high_mean": float(mask[1].mean()),
+                "softmax_sum_max_error": float(
+                    (mask.sum(dim=0) - 1.0).abs().max()),
+            }
+        sample_metadata.append(sample)
 
     margin, gap = 10, 10
     title_height, image_height, label_height = 22, 32, 21

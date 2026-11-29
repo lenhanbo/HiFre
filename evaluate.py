@@ -124,6 +124,9 @@ def evaluate(config, dataset_root, checkpoint_path, output, max_samples=0):
         fake_features.append(inception_features(inception, generated, generated_lens.cpu(), device))
         if batch_index == 0:
             preview_count = min(int(cfg.training.preview_items), len(images))
+            frequency_low, frequency_high, frequency_masks = E.band_splitter(
+                images[:preview_count], device_lengths[:preview_count],
+                return_masks=True)
             preview_generator = torch.Generator(device=device).manual_seed(
                 int(cfg.evaluation.seed) + 1_000_003)
             random_z_single = torch.randn(
@@ -146,7 +149,10 @@ def evaluate(config, dataset_root, checkpoint_path, output, max_samples=0):
                     "frequency_encoder_variant": FREQUENCY_ENCODER_VARIANT,
                     "random_preview_z": random_z_single[0].float().cpu().tolist(),
                     "fused_style_vectors": style[:preview_count].float().cpu().tolist(),
-                })
+                },
+                frequency_low=frequency_low,
+                frequency_high=frequency_high,
+                frequency_masks=frequency_masks)
         processed += len(images)
         if batch_index == 0 or processed == count or batch_index % int(cfg.evaluation.log_every) == 0:
             print(f"[evaluation] {processed}/{count}", flush=True)

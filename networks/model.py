@@ -184,6 +184,9 @@ class AdversarialModel(BaseModel):
             random_z = random_z_single.expand(count, -1)
             frequency_style = self.models.E(
                 images, image_lens, self.models.W.cnn_backbone, vae_mode=False)
+            frequency_low, frequency_high, frequency_masks = (
+                self.models.E.band_splitter(
+                    images, image_lens, return_masks=True))
             reference_noise = torch.randn(
                 (count, 32), generator=generator, device=self.device)
             random_images = self._generate(random_z, labels, label_lens)
@@ -216,7 +219,10 @@ class AdversarialModel(BaseModel):
                 reference_texts, query_texts, path, max_items=count,
                 writer_ids=writers,
                 header=f"TRAIN | epoch={epoch:03d} | global_step={global_step:08d} | seed={preview_seed}",
-                metadata=metadata)
+                metadata=metadata,
+                frequency_low=frequency_low,
+                frequency_high=frequency_high,
+                frequency_masks=frequency_masks)
         finally:
             for name, model in self.models.items():
                 model.train(modes[name])

@@ -83,8 +83,10 @@ hierarchical Generator latent in `[noise, low, original, high]` order.
 Training writes an annotated panel and companion JSON metadata file under
 `OUTPUT/previews/step_NNNNNNNN.{png,json}` every `preview_every_steps` optimizer
 iterations. Each row records its writer index, reference text, generated query,
-valid widths, deterministic preview seed, and compares the real reference,
-one shared random style, and `[noise, low, original, high]` reference style.
+valid widths, deterministic preview seed, and shows the original reference,
+FFT-shifted low/high softmax masks, both branches after IFFT, one shared random
+style, and the fused multiband reference style. The JSON companion records mask
+means and the per-sample softmax-sum error.
 Setting `preview_every_steps: 0` disables training previews. The smoke test always
 writes one preview, and final evaluation writes an annotated `preview.png` plus
 `preview.json` without opening the test split during training.
