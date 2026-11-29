@@ -11,8 +11,11 @@ band-specific encoders are fused into one learned 96-D style representation:
 ```
 
 Low frequency uses a multi-scale 2-D glyph encoder, original pixels use the
-unchanged HiGAN `StyleEncoder`, and high frequency uses aggregated horizontal
-`1xL` and vertical `Lx1` kernels. Cross-band attention and an MLP fuse all three
+unchanged HiGAN `StyleEncoder`, and high frequency uses horizontal `1xL` and
+vertical `Lx1` kernels. Before every kernel branch, the feature is transformed
+by FFT; learned gates are softmaxed across branches at every frequency bin;
+each masked spectrum is independently transformed back by IFFT and sent to its
+matching kernel. Cross-band attention and an MLP then fuse all three encoder
 features before HiGAN splits the unified style hierarchically. There is no fixed
 band-to-GBlock assignment. The original-pixel HiGAN encoder remains the VAE
 anchor for KL; style reconstruction operates on the fused 96-D style.
@@ -70,10 +73,11 @@ frequency:
   padding_mode: reflect
   precompute_train: true
   precompute_batch_size: 64
-  encoder_variant: band_fusion_v1
+  encoder_variant: band_fusion_spectral_gated_v3
   band_encoders:
     low_kernel_sizes: [3, 5]
     high_directional_lengths: [3, 5, 7]
+    spectral_kernel_gates: true
     fusion_heads: 4
     fusion_hidden_dim: 192
 training:

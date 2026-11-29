@@ -19,10 +19,11 @@ def test_spisgan_configuration_dimensions():
     assert cfg.training.max_hours >= 0
     assert cfg.frequency.precompute_train is True
     assert cfg.frequency.precompute_batch_size == 64
-    assert cfg.frequency.encoder_variant == "band_fusion_v1"
+    assert cfg.frequency.encoder_variant == "band_fusion_spectral_gated_v3"
     assert cfg.frequency.band_encoders.low_kernel_sizes == [3, 5]
     assert cfg.frequency.band_encoders.high_directional_lengths == [3, 5, 7]
     assert cfg.frequency.band_encoders.fusion_heads == 4
+    assert cfg.frequency.band_encoders.spectral_kernel_gates is True
 
 
 def test_training_hour_limit_is_optional_and_uses_elapsed_wall_time():

@@ -10,7 +10,7 @@ from higan_frequency.band_encoders import (BandFeatureFusion,
 from networks.module import StyleEncoder
 
 
-FREQUENCY_ENCODER_VARIANT = "band_fusion_v1"
+FREQUENCY_ENCODER_VARIANT = "band_fusion_spectral_gated_v3"
 
 
 def _pad_right(image: torch.Tensor, width: int, mode: str) -> torch.Tensor:
@@ -85,6 +85,8 @@ class FrequencyStyleEncoder(nn.Module):
         self.padding_mode = str(padding_mode)
         self.pixel_encoder = StyleEncoder(**encoder_kwargs)
         settings = dict(band_config or {})
+        if not bool(settings.get("spectral_kernel_gates", True)):
+            raise ValueError("band encoders require spectral_kernel_gates=true")
         common = {
             "style_dim": 32,
             "base_channels": int(settings.get("base_channels", 32)),

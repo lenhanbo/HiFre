@@ -9,7 +9,7 @@ frequency:
   padding_mode: reflect
   precompute_train: true
   precompute_batch_size: 64
-  encoder_variant: band_fusion_v1
+  encoder_variant: band_fusion_spectral_gated_v3
   band_encoders:
     base_channels: 32
     max_channels: 128
@@ -18,6 +18,7 @@ frequency:
     low_kernel_sizes: [3, 5]
     low_dilation: 2
     high_directional_lengths: [3, 5, 7]
+    spectral_kernel_gates: true
     fusion_heads: 4
     fusion_hidden_dim: 192
     fusion_dropout: 0.0
