@@ -3,9 +3,8 @@ from torch import nn
 
 from higan_frequency.band_encoders import (BandFeatureFusion,
                                            HighFrequencyDirectionalEncoder,
-                                           LowFrequencyGlyphEncoder,
-                                           SpectralKernelGate)
-from higan_frequency.frequency import FrequencyStyleEncoder
+                                           LowFrequencyGlyphEncoder)
+from higan_frequency.frequency import FrequencyStyleEncoder, LearnedFrequencyGate
 from lib.utils import yaml2config
 from networks.BigGAN_networks import Generator
 from networks.module import StyleEncoder
@@ -44,36 +43,18 @@ def test_high_encoder_contains_horizontal_and_vertical_directional_kernels():
         assert (length, 1) in kernels
 
 
-def test_spectral_gate_softmaxes_frequency_masks_then_iffts_each_branch():
-    gate = SpectralKernelGate(branch_count=3)
+def test_single_frequency_gate_softmaxes_low_high_masks_then_iffts():
+    gate = LearnedFrequencyGate()
     image = torch.randn(2, 4, 8, 12, requires_grad=True)
-    branches, masks = gate(image)
-    assert len(branches) == 3
-    assert masks.shape == (2, 3, 8, 12)
+    low, high, masks = gate(image)
+    assert masks.shape == (2, 2, 8, 12)
     torch.testing.assert_close(
         masks.sum(dim=1), torch.ones(2, 8, 12), atol=1e-6, rtol=1e-6)
     torch.testing.assert_close(
-        sum(branches), image.float(), atol=2e-5, rtol=2e-5)
-    branches[0].square().mean().backward()
+        low + high, image.float(), atol=2e-5, rtol=2e-5)
+    low.square().mean().backward()
     assert gate.coordinate_weight.grad is not None
     assert gate.magnitude_weight.grad is not None
-
-
-def test_low_and_high_expose_one_frequency_mask_per_kernel_branch():
-    low = LowFrequencyGlyphEncoder(
-        kernel_sizes=(3, 5), dilation=2, **small_kwargs())
-    high = HighFrequencyDirectionalEncoder(
-        directional_lengths=(3, 5), **small_kwargs())
-    image = torch.randn(2, 1, 32, 32)
-    lengths = torch.tensor([29, 32])
-    _, low_masks = low.forward_with_masks(image, lengths)
-    _, high_masks = high.forward_with_masks(image, lengths)
-    assert len(low_masks) == len(high_masks) == 4
-    assert all(mask.shape[1] == 3 for mask in low_masks)
-    assert all(mask.shape[1] == 4 for mask in high_masks)
-    for mask in (*low_masks, *high_masks):
-        torch.testing.assert_close(
-            mask.sum(dim=1), torch.ones_like(mask[:, 0]), atol=1e-6, rtol=1e-6)
 
 
 def test_band_encoders_preserve_batch_shape_and_backpropagate():
@@ -90,8 +71,6 @@ def test_band_encoders_preserve_batch_shape_and_backpropagate():
     assert images.grad is not None
     assert all(any(parameter.grad is not None for parameter in encoder.parameters())
                for encoder in (low, high))
-    assert low.blocks[0].kernel_gate.coordinate_weight.grad is not None
-    assert high.blocks[0].kernel_gate.coordinate_weight.grad is not None
 
 
 def test_pixel_path_is_the_upstream_higan_style_encoder():

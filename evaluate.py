@@ -83,8 +83,7 @@ def evaluate(config, dataset_root, checkpoint_path, output, max_samples=0):
             "checkpoint frequency encoder mismatch: "
             f"checkpoint={variant!r}, configured={FREQUENCY_ENCODER_VARIANT!r}")
     G = Generator(**cfg.GenModel).to(device)
-    E = FrequencyStyleEncoder(cutoff=cfg.frequency.cutoff,
-                              padding_mode=cfg.frequency.padding_mode,
+    E = FrequencyStyleEncoder(padding_mode=cfg.frequency.padding_mode,
                               band_config=cfg.frequency.band_encoders,
                               **cfg.EncModel).to(device)
     W = WriterIdentifier(**cfg.WidModel).to(device)

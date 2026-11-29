@@ -17,13 +17,12 @@ def test_spisgan_configuration_dimensions():
     assert cfg.EncModel.style_dim == 32
     assert cfg.GenModel.style_dim == 128
     assert cfg.training.max_hours >= 0
-    assert cfg.frequency.precompute_train is True
-    assert cfg.frequency.precompute_batch_size == 64
-    assert cfg.frequency.encoder_variant == "band_fusion_spectral_gated_v3"
+    assert "cutoff" not in cfg.frequency
+    assert "precompute_train" not in cfg.frequency
+    assert cfg.frequency.encoder_variant == "single_gate_band_fusion_v5"
     assert cfg.frequency.band_encoders.low_kernel_sizes == [3, 5]
     assert cfg.frequency.band_encoders.high_directional_lengths == [3, 5, 7]
     assert cfg.frequency.band_encoders.fusion_heads == 4
-    assert cfg.frequency.band_encoders.spectral_kernel_gates is True
 
 
 def test_training_hour_limit_is_optional_and_uses_elapsed_wall_time():
@@ -32,14 +31,16 @@ def test_training_hour_limit_is_optional_and_uses_elapsed_wall_time():
     assert training_time_limit_reached(100.0, 2.0, now=7300.0)
 
 
-def test_kaggle_notebook_exposes_runtime_and_frequency_cache_controls():
+def test_kaggle_notebook_exposes_runtime_controls_and_learned_splitter():
     notebook = json.loads(
         (ROOT / "kaggle" / "higan_frequency.ipynb").read_text(encoding="utf-8"))
     source = "\n".join(
         "".join(cell.get("source", [])) for cell in notebook["cells"])
-    for name in ("MAX_HOURS", "PRECOMPUTE_FREQUENCY", "PRECOMPUTE_BATCH_SIZE",
-                 "PREVIEW_EVERY_STEPS", "PREVIEW_ITEMS"):
+    for name in ("MAX_HOURS", "PREVIEW_EVERY_STEPS", "PREVIEW_ITEMS",
+                 "LearnedFrequencyBandSplitter"):
         assert name in source
+    assert "CUTOFF" not in source
+    assert "PRECOMPUTE_FREQUENCY" not in source
     assert "'restore', '--', 'configs/config.yaml'" in source
     assert "subprocess.run(['git', 'clone'" in source
     assert "|| git clone" not in source

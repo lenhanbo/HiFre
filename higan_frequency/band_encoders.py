@@ -18,43 +18,6 @@ def _group_norm(channels: int, maximum_groups: int) -> nn.GroupNorm:
     return nn.GroupNorm(groups, channels)
 
 
-class SpectralKernelGate(nn.Module):
-    """Partition an FFT into learned branch masks and invert every partition."""
-
-    def __init__(self, branch_count: int):
-        super().__init__()
-        self.branch_count = int(branch_count)
-        # Each branch learns frequency-coordinate and content-magnitude gates.
-        # Zeros produce uniform softmax masks before training.
-        self.coordinate_weight = nn.Parameter(torch.zeros(self.branch_count, 4))
-        self.magnitude_weight = nn.Parameter(torch.zeros(self.branch_count))
-        self.bias = nn.Parameter(torch.zeros(self.branch_count))
-
-    def forward(self, value: torch.Tensor):
-        source = value.float()
-        spectrum = torch.fft.fft2(source, dim=(-2, -1))
-        height, width = source.shape[-2:]
-        fy = torch.fft.fftfreq(height, device=source.device, dtype=source.dtype)
-        fx = torch.fft.fftfreq(width, device=source.device, dtype=source.dtype)
-        abs_y = fy.abs()[:, None].expand(height, width)
-        abs_x = fx.abs()[None, :].expand(height, width)
-        radius = torch.sqrt(abs_x.square() + abs_y.square() + 1e-12)
-        coordinates = torch.stack((abs_x, abs_y, radius, abs_x - abs_y), dim=0)
-
-        magnitude = torch.log1p(spectrum.abs()).mean(dim=1)
-        magnitude = (magnitude - magnitude.mean((-2, -1), keepdim=True)) / (
-            magnitude.std((-2, -1), keepdim=True) + 1e-6)
-        coordinate_logits = torch.einsum(
-            "kc,chw->khw", self.coordinate_weight, coordinates)
-        logits = (coordinate_logits[None, ...]
-                  + magnitude[:, None, ...] * self.magnitude_weight[None, :, None, None]
-                  + self.bias[None, :, None, None])
-        masks = torch.softmax(logits, dim=1)
-        branch_spectra = spectrum[:, None, ...] * masks[:, :, None, ...]
-        branch_values = torch.fft.ifft2(branch_spectra, dim=(-2, -1)).real
-        return [branch_values[:, index] for index in range(self.branch_count)], masks
-
-
 class MaskedStyleHead(nn.Module):
     """Pool variable-width features and project them to one style vector."""
 
@@ -102,7 +65,6 @@ class GlyphBlock(nn.Module):
             _group_norm(out_channels, norm_groups),
             nn.LeakyReLU(0.2, inplace=False),
         ))
-        self.kernel_gate = SpectralKernelGate(len(self.branches))
         self.aggregate = nn.Sequential(
             nn.Conv2d(out_channels * len(self.branches), out_channels, 1),
             _group_norm(out_channels, norm_groups),
@@ -110,14 +72,10 @@ class GlyphBlock(nn.Module):
         self.shortcut = nn.Conv2d(in_channels, out_channels, 1, stride=2)
         self.activation = nn.LeakyReLU(0.2, inplace=False)
 
-    def forward(self, value: torch.Tensor, return_masks: bool = False):
-        branch_inputs, masks = self.kernel_gate(value)
-        branches = torch.cat([
-            branch(branch_input)
-            for branch, branch_input in zip(self.branches, branch_inputs)
-        ], dim=1)
+    def forward(self, value: torch.Tensor):
+        branches = torch.cat([branch(value) for branch in self.branches], dim=1)
         output = self.activation(self.aggregate(branches) + self.shortcut(value))
-        return (output, masks) if return_masks else output
+        return output
 
 
 class LowFrequencyGlyphEncoder(nn.Module):
@@ -146,28 +104,13 @@ class LowFrequencyGlyphEncoder(nn.Module):
             blocks.append(GlyphBlock(
                 in_channels, out_channels, kernel_sizes, int(dilation), int(norm_groups)))
             in_channels = out_channels
-        self.blocks = nn.ModuleList(blocks)
+        self.blocks = nn.Sequential(*blocks)
         self.style_head = MaskedStyleHead(channels[-1], self.style_dim)
         if init != "none":
             init_weights(self, init)
 
-    def extract_features(self, image, return_masks=False):
-        value = self.stem(image.float())
-        masks = []
-        for block in self.blocks:
-            if return_masks:
-                value, block_masks = block(value, return_masks=True)
-                masks.append(block_masks)
-            else:
-                value = block(value)
-        return (value, masks) if return_masks else value
-
     def forward(self, image, lengths, backbone=None, vae_mode=False):
-        return self.style_head(self.extract_features(image), lengths)
-
-    def forward_with_masks(self, image, lengths):
-        feature, masks = self.extract_features(image, return_masks=True)
-        return self.style_head(feature, lengths), masks
+        return self.style_head(self.blocks(self.stem(image.float())), lengths)
 
 
 class DirectionalBlock(nn.Module):
@@ -191,7 +134,6 @@ class DirectionalBlock(nn.Module):
                           padding=(length // 2, 0)),
             ])
         self.branches = nn.ModuleList(branches)
-        self.kernel_gate = SpectralKernelGate(branch_count)
         self.aggregate = nn.Sequential(
             nn.Conv2d(branch_channels * branch_count, out_channels, 1),
             _group_norm(out_channels, norm_groups),
@@ -199,14 +141,10 @@ class DirectionalBlock(nn.Module):
         self.shortcut = nn.Conv2d(in_channels, out_channels, 1, stride=2)
         self.activation = nn.LeakyReLU(0.2, inplace=False)
 
-    def forward(self, value: torch.Tensor, return_masks: bool = False):
-        branch_inputs, masks = self.kernel_gate(value)
-        branches = torch.cat([
-            branch(branch_input)
-            for branch, branch_input in zip(self.branches, branch_inputs)
-        ], dim=1)
+    def forward(self, value: torch.Tensor):
+        branches = torch.cat([branch(value) for branch in self.branches], dim=1)
         output = self.activation(self.aggregate(branches) + self.shortcut(value))
-        return (output, masks) if return_masks else output
+        return output
 
 
 class HighFrequencyDirectionalEncoder(nn.Module):
@@ -235,28 +173,13 @@ class HighFrequencyDirectionalEncoder(nn.Module):
             blocks.append(DirectionalBlock(
                 in_channels, out_channels, directional_lengths, int(norm_groups)))
             in_channels = out_channels
-        self.blocks = nn.ModuleList(blocks)
+        self.blocks = nn.Sequential(*blocks)
         self.style_head = MaskedStyleHead(channels[-1], self.style_dim)
         if init != "none":
             init_weights(self, init)
 
-    def extract_features(self, image, return_masks=False):
-        value = self.stem(image.float())
-        masks = []
-        for block in self.blocks:
-            if return_masks:
-                value, block_masks = block(value, return_masks=True)
-                masks.append(block_masks)
-            else:
-                value = block(value)
-        return (value, masks) if return_masks else value
-
     def forward(self, image, lengths, backbone=None, vae_mode=False):
-        return self.style_head(self.extract_features(image), lengths)
-
-    def forward_with_masks(self, image, lengths):
-        feature, masks = self.extract_features(image, return_masks=True)
-        return self.style_head(feature, lengths), masks
+        return self.style_head(self.blocks(self.stem(image.float())), lengths)
 
 
 class BandFeatureFusion(nn.Module):
@@ -302,5 +225,4 @@ class BandFeatureFusion(nn.Module):
 __all__ = [
     "BandFeatureFusion", "GlyphBlock", "HighFrequencyDirectionalEncoder",
     "LowFrequencyGlyphEncoder", "MaskedStyleHead", "DirectionalBlock",
-    "SpectralKernelGate",
 ]

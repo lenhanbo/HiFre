@@ -10,7 +10,7 @@ from higan_frequency.band_encoders import (BandFeatureFusion,
 from networks.module import StyleEncoder
 
 
-FREQUENCY_ENCODER_VARIANT = "band_fusion_spectral_gated_v3"
+FREQUENCY_ENCODER_VARIANT = "single_gate_band_fusion_v5"
 
 
 def _pad_right(image: torch.Tensor, width: int, mode: str) -> torch.Tensor:
@@ -26,67 +26,96 @@ def _pad_right(image: torch.Tensor, width: int, mode: str) -> torch.Tensor:
     return image
 
 
-def split_frequency_bands(images: torch.Tensor, image_lens: torch.Tensor,
-                          cutoff: float = 0.06,
-                          padding_mode: str = "reflect") -> tuple[torch.Tensor, torch.Tensor]:
-    """Split each valid word image into differentiable Gaussian low/high bands."""
-    if images.ndim != 4:
-        raise ValueError("images must have shape [batch, channels, height, width]")
-    if len(image_lens) != len(images):
-        raise ValueError("image_lens must contain one width per image")
-    if cutoff <= 0:
-        raise ValueError("cutoff must be positive")
-    if padding_mode != "reflect":
-        raise ValueError("frequency.padding_mode must be 'reflect'")
+class LearnedFrequencyGate(nn.Module):
+    """Create the pipeline's single learned low/high softmax partition."""
 
-    source = images.float()
-    canvas_width = source.shape[-1]
-    # Copy all lengths to the host in one operation. Calling Tensor.item() for
-    # every sample serializes CUDA work once per image and is particularly
-    # expensive because this function is used several times per train step.
-    widths = [int(width) for width in image_lens.detach().cpu().tolist()]
-    groups: dict[int, list[int]] = {}
-    for index, width in enumerate(widths):
-        if width < 1 or width > canvas_width:
-            raise ValueError(f"invalid image width {width} for canvas {canvas_width}")
-        groups.setdefault(width, []).append(index)
+    def __init__(self):
+        super().__init__()
+        self.coordinate_weight = nn.Parameter(torch.zeros(2, 4))
+        self.magnitude_weight = nn.Parameter(torch.zeros(2))
+        self.bias = nn.Parameter(torch.zeros(2))
+        with torch.no_grad():
+            self.coordinate_weight[0, 2] = -4.0
+            self.coordinate_weight[1, 2] = 4.0
+            self.bias.copy_(torch.tensor([1.0, -1.0]))
 
-    # Words with the same valid width can share a batched FFT and one frequency
-    # mask. Generated words have widths in multiples of char_width, so this
-    # removes many small sequential FFT launches without changing the result.
-    lows: list[torch.Tensor | None] = [None] * len(source)
-    highs: list[torch.Tensor | None] = [None] * len(source)
-    for width, indices in groups.items():
-        batch_indices = torch.as_tensor(indices, device=source.device, dtype=torch.long)
-        valid = source.index_select(0, batch_indices)[..., :width]
-        height = valid.shape[-2]
-        fy = torch.fft.fftfreq(height, device=valid.device, dtype=torch.float32)
-        fx = torch.fft.fftfreq(width, device=valid.device, dtype=torch.float32)
-        distance2 = (fy[:, None] / cutoff).square() + (fx[None, :] / cutoff).square()
-        low_mask = torch.exp(-0.5 * distance2)[None, None, ...]
-        spectrum = torch.fft.fft2(valid, dim=(-2, -1))
-        low = torch.fft.ifft2(spectrum * low_mask, dim=(-2, -1)).real
-        high = valid - low
-        for group_index, source_index in enumerate(indices):
-            lows[source_index] = _pad_right(low[group_index], canvas_width, padding_mode)
-            highs[source_index] = _pad_right(high[group_index], canvas_width, padding_mode)
-    return torch.stack(lows), torch.stack(highs)  # type: ignore[arg-type]
+    def forward(self, value: torch.Tensor):
+        source = value.float()
+        spectrum = torch.fft.fft2(source, dim=(-2, -1))
+        height, width = source.shape[-2:]
+        fy = torch.fft.fftfreq(height, device=source.device, dtype=source.dtype)
+        fx = torch.fft.fftfreq(width, device=source.device, dtype=source.dtype)
+        abs_y = fy.abs()[:, None].expand(height, width)
+        abs_x = fx.abs()[None, :].expand(height, width)
+        radius = torch.sqrt(abs_x.square() + abs_y.square() + 1e-12)
+        coordinates = torch.stack((abs_x, abs_y, radius, abs_x - abs_y), dim=0)
+        magnitude = torch.log1p(spectrum.abs()).mean(dim=1)
+        magnitude = (magnitude - magnitude.mean((-2, -1), keepdim=True)) / (
+            magnitude.std((-2, -1), keepdim=True) + 1e-6)
+        coordinate_logits = torch.einsum(
+            "kc,chw->khw", self.coordinate_weight, coordinates)
+        logits = (coordinate_logits[None, ...]
+                  + magnitude[:, None, ...] * self.magnitude_weight[None, :, None, None]
+                  + self.bias[None, :, None, None])
+        masks = torch.softmax(logits, dim=1)
+        branch_spectra = spectrum[:, None, ...] * masks[:, :, None, ...]
+        branch_values = torch.fft.ifft2(branch_spectra, dim=(-2, -1)).real
+        return branch_values[:, 0], branch_values[:, 1], masks
+
+
+class LearnedFrequencyBandSplitter(nn.Module):
+    """Learn complementary low/high masks directly from the original FFT."""
+
+    def __init__(self, padding_mode: str = "reflect"):
+        super().__init__()
+        if padding_mode != "reflect":
+            raise ValueError("frequency.padding_mode must be 'reflect'")
+        self.padding_mode = str(padding_mode)
+        self.gate = LearnedFrequencyGate()
+
+    def forward(self, images: torch.Tensor, image_lens: torch.Tensor,
+                return_masks: bool = False):
+        if images.ndim != 4:
+            raise ValueError("images must have shape [batch, channels, height, width]")
+        if len(image_lens) != len(images):
+            raise ValueError("image_lens must contain one width per image")
+        source = images.float()
+        canvas_width = source.shape[-1]
+        widths = [int(width) for width in image_lens.detach().cpu().tolist()]
+        groups: dict[int, list[int]] = {}
+        for index, width in enumerate(widths):
+            if width < 1 or width > canvas_width:
+                raise ValueError(f"invalid image width {width} for canvas {canvas_width}")
+            groups.setdefault(width, []).append(index)
+
+        lows: list[torch.Tensor | None] = [None] * len(source)
+        highs: list[torch.Tensor | None] = [None] * len(source)
+        sample_masks: list[torch.Tensor | None] = [None] * len(source)
+        for width, indices in groups.items():
+            batch_indices = torch.as_tensor(indices, device=source.device, dtype=torch.long)
+            valid = source.index_select(0, batch_indices)[..., :width]
+            low_group, high_group, masks = self.gate(valid)
+            for group_index, source_index in enumerate(indices):
+                lows[source_index] = _pad_right(
+                    low_group[group_index], canvas_width, self.padding_mode)
+                highs[source_index] = _pad_right(
+                    high_group[group_index], canvas_width, self.padding_mode)
+                sample_masks[source_index] = masks[group_index]
+        result = (torch.stack(lows), torch.stack(highs))  # type: ignore[arg-type]
+        return result + (sample_masks,) if return_masks else result
 
 
 class FrequencyStyleEncoder(nn.Module):
     """Band-specific low/pixel/high encoders with a HiGAN pixel-style anchor."""
 
-    def __init__(self, cutoff: float = 0.06, padding_mode: str = "reflect",
-                 band_config=None, **encoder_kwargs):
+    def __init__(self, padding_mode: str = "reflect", band_config=None, **encoder_kwargs):
         super().__init__()
         if int(encoder_kwargs.get("style_dim", 32)) != 32:
             raise ValueError("FrequencyStyleEncoder requires EncModel.style_dim=32")
-        self.cutoff = float(cutoff)
         self.padding_mode = str(padding_mode)
+        self.band_splitter = LearnedFrequencyBandSplitter(self.padding_mode)
         self.pixel_encoder = StyleEncoder(**encoder_kwargs)
         settings = dict(band_config or {})
-        if not bool(settings.get("spectral_kernel_gates", True)):
-            raise ValueError("band encoders require spectral_kernel_gates=true")
         common = {
             "style_dim": 32,
             "base_channels": int(settings.get("base_channels", 32)),
@@ -118,15 +147,8 @@ class FrequencyStyleEncoder(nn.Module):
             images.float(), image_lens, wid_cnn_backbone, vae_mode=vae_mode)
 
     def forward(self, images: torch.Tensor, image_lens: torch.Tensor,
-                wid_cnn_backbone=None, vae_mode: bool = False,
-                frequency_bands: tuple[torch.Tensor, torch.Tensor] | None = None):
-        if frequency_bands is None:
-            low, high = split_frequency_bands(
-                images, image_lens, cutoff=self.cutoff, padding_mode=self.padding_mode)
-        else:
-            low, high = frequency_bands
-            if low.shape != images.shape or high.shape != images.shape:
-                raise ValueError("precomputed frequency bands must match images")
+                wid_cnn_backbone=None, vae_mode: bool = False):
+        low, high = self.band_splitter(images, image_lens)
         low_style = self.low_encoder(low, image_lens)
         high_style = self.high_encoder(high, image_lens)
         if not vae_mode:

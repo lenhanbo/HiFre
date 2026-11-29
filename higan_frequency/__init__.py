@@ -1,5 +1,8 @@
 """Frequency-conditioned HiGAN components."""
 
-from .frequency import FrequencyStyleEncoder, split_frequency_bands
+from .frequency import (FrequencyStyleEncoder, LearnedFrequencyBandSplitter,
+                        LearnedFrequencyGate)
 
-__all__ = ["FrequencyStyleEncoder", "split_frequency_bands"]
+__all__ = [
+    "FrequencyStyleEncoder", "LearnedFrequencyBandSplitter", "LearnedFrequencyGate",
+]

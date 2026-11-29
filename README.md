@@ -10,27 +10,19 @@ band-specific encoders are fused into one learned 96-D style representation:
                                      [noise32 | fused style96]
 ```
 
-Low frequency uses a multi-scale 2-D glyph encoder, original pixels use the
-unchanged HiGAN `StyleEncoder`, and high frequency uses horizontal `1xL` and
-vertical `Lx1` kernels. Before every kernel branch, the feature is transformed
-by FFT; learned gates are softmaxed across branches at every frequency bin;
-each masked spectrum is independently transformed back by IFFT and sent to its
-matching kernel. Cross-band attention and an MLP then fuse all three encoder
-features before HiGAN splits the unified style hierarchically. There is no fixed
+The original image passes through the pipeline's single learned frequency gate:
+FFT, a complementary low/high softmax mask at every frequency bin, and one IFFT
+for each branch. There is no fixed cutoff and no additional gating inside the
+encoders. Low uses a multi-scale 2-D glyph encoder, original pixels use the
+unchanged HiGAN `StyleEncoder`, and high uses horizontal `1xL` and vertical
+`Lx1` kernels. Cross-band attention and an MLP fuse all three encoder features
+before HiGAN splits the unified style hierarchically. There is no fixed
 band-to-GBlock assignment. The original-pixel HiGAN encoder remains the VAE
 anchor for KL; style reconstruction operates on the fused 96-D style.
 
-The Gaussian FFT split is computed independently over every valid word width,
-uses `float32`, reflection padding, and does not clamp or normalize either band.
-
-Before production training starts, the full train split is scanned once and its
-low-frequency images are written to
-`OUTPUT/frequency_cache/train_32_low_float32.npy`. The mmap cache stores only
-`low`; each batch reconstructs `high = original - low`. Its JSON metadata binds
-the cache to the source path, size, modification time, cutoff, padding mode,
-shape, and dtype, so a matching cache is reused and a stale cache is rebuilt.
-Generated images still use differentiable FFT at runtime for style
-reconstruction because they change after every optimizer step.
+The learned FFT split is computed independently over every valid word width,
+uses `float32`, reflection padding, and remains differentiable. Because its masks
+change during training, low/high bands cannot be precomputed or cached.
 
 ## Data protocol
 
@@ -69,15 +61,11 @@ switches are:
 
 ```yaml
 frequency:
-  cutoff: 0.06
   padding_mode: reflect
-  precompute_train: true
-  precompute_batch_size: 64
-  encoder_variant: band_fusion_spectral_gated_v3
+  encoder_variant: single_gate_band_fusion_v5
   band_encoders:
     low_kernel_sizes: [3, 5]
     high_directional_lengths: [3, 5, 7]
-    spectral_kernel_gates: true
     fusion_heads: 4
     fusion_hidden_dim: 192
 training:
