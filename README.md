@@ -91,6 +91,18 @@ Setting `preview_every_steps: 0` disables training previews. The smoke test alwa
 writes one preview, and final evaluation writes an annotated `preview.png` plus
 `preview.json` without opening the test split during training.
 
+## Optional generated-style SupCon
+
+SupCon is adapted from the sibling `HiGAN-Contrastive` implementation and is off
+by default. Enable it in the single config with `supcon.enabled: true`. Enabled
+batches contain two distinct words for each of `writers_per_batch` writers. One
+shared noise vector is combined with each fused reference style, the generated
+images are encoded again, and supervised contrastive loss groups the resulting
+96-D styles by writer. `text_mode` accepts `per_item` or `shared`; `start_step`
+and `ramp_steps` control the optional linear weight warm-up. The batch size must
+equal `2 * writers_per_batch`. When disabled, training retains the baseline
+shuffled loader and does not construct the SupCon graph.
+
 `training.max_hours` is a soft wall-clock limit checked after every completed
 batch. At the limit, training writes a final annotated preview and `last.pth`,
 then the normal one-shot final evaluation runs from that checkpoint. The current

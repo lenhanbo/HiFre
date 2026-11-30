@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import random
+from collections import defaultdict
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 import h5py
 import numpy as np
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, Sampler
 
 from lib.alphabet import Alphabets, strLabelConverter
 
@@ -90,3 +93,45 @@ def collate_words(batch):
         padded_labels[index, :len(label)] = label
     return (padded, valid_lens, padded_labels, label_lens,
             torch.tensor(writers, dtype=torch.long), list(texts))
+
+
+class WriterPairBatchSampler(Sampler[list[int]]):
+    """Deterministic batches with two distinct samples for every selected writer."""
+
+    def __init__(self, writer_ids: Sequence[int], writers_per_batch: int = 8,
+                 seed: int = 123456):
+        self.seed = int(seed)
+        self.epoch = 0
+        self.writers_per_batch = int(writers_per_batch)
+        if self.writers_per_batch < 1:
+            raise ValueError("writers_per_batch must be positive")
+        self.by_writer: dict[int, list[int]] = defaultdict(list)
+        for index, writer in enumerate(writer_ids):
+            self.by_writer[int(writer)].append(index)
+        self.by_writer = {
+            writer: indices for writer, indices in self.by_writer.items()
+            if len(indices) >= 2
+        }
+        if len(self.by_writer) < self.writers_per_batch:
+            raise ValueError(
+                f"Need {self.writers_per_batch} eligible writers, got {len(self.by_writer)}")
+        self._batches_per_epoch = max(
+            1, len(writer_ids) // (2 * self.writers_per_batch))
+
+    def __len__(self) -> int:
+        return self._batches_per_epoch
+
+    def _batch(self, batch_index: int) -> list[int]:
+        rng = random.Random(self.seed + self.epoch * 1_000_003 + batch_index * 9_973)
+        writers = rng.sample(sorted(self.by_writer), self.writers_per_batch)
+        result = []
+        for writer in writers:
+            result.extend(rng.sample(self.by_writer[writer], 2))
+        return result
+
+    def __iter__(self) -> Iterator[list[int]]:
+        for batch_index in range(self._batches_per_epoch):
+            yield self._batch(batch_index)
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)

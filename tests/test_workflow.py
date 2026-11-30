@@ -23,6 +23,9 @@ def test_spisgan_configuration_dimensions():
     assert cfg.frequency.band_encoders.low_kernel_sizes == [3, 5]
     assert cfg.frequency.band_encoders.high_directional_lengths == [3, 5, 7]
     assert cfg.frequency.band_encoders.fusion_heads == 4
+    assert cfg.supcon.enabled is False
+    assert cfg.supcon.weight == 0.1
+    assert cfg.training.batch_size == 2 * cfg.supcon.writers_per_batch
 
 
 def test_training_hour_limit_is_optional_and_uses_elapsed_wall_time():
@@ -37,6 +40,7 @@ def test_kaggle_notebook_exposes_runtime_controls_and_learned_splitter():
     source = "\n".join(
         "".join(cell.get("source", [])) for cell in notebook["cells"])
     for name in ("MAX_HOURS", "PREVIEW_EVERY_STEPS", "PREVIEW_ITEMS",
+                 "SUPCON_ENABLED",
                  "LearnedFrequencyBandSplitter"):
         assert name in source
     assert "CUTOFF" not in source
@@ -69,3 +73,11 @@ def test_style_reconstruction_disabled_removes_info_term_and_logs_zero():
     assert "info_loss = adv_loss.new_zeros(())" in source
     assert "gp_info = adv_loss.new_zeros(())" in source
     assert "generator_loss = generator_loss + gp_info * info_loss" in source
+
+
+def test_supcon_is_opt_in_and_checkpointed():
+    source = (ROOT / "networks" / "model.py").read_text(encoding="utf-8")
+    assert "if self.supcon_enabled:" in source
+    assert 'self.print("SupCon disabled; using the baseline shuffled DataLoader")' in source
+    assert '"supcon": {' in source
+    assert "effective_supcon_weight * supcon_loss" in source

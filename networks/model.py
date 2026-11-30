@@ -11,8 +11,12 @@ from munch import Munch
 from torch.nn import CTCLoss, CrossEntropyLoss
 from torch.utils.data import DataLoader
 
-from higan_frequency.data import SpiSGANHDF5Dataset, collate_words
+from higan_frequency.data import (SpiSGANHDF5Dataset, WriterPairBatchSampler,
+                                  collate_words)
 from higan_frequency.frequency import FREQUENCY_ENCODER_VARIANT, FrequencyStyleEncoder
+from higan_frequency.losses import (optional_supcon_loss,
+                                    supervised_contrastive_loss,
+                                    supcon_weight_at_step)
 from higan_frequency.preview import save_preview
 from lib.alphabet import Alphabets, get_lexicon, strLabelConverter, word_capitalize
 from lib.utils import AverageMeterManager, get_logger, option_to_string
@@ -73,6 +77,15 @@ class BaseModel:
             "epoch": int(epoch),
             "frequency": {"padding_mode": str(self.opt.frequency.padding_mode),
                           "encoder_variant": FREQUENCY_ENCODER_VARIANT},
+            "supcon": {
+                "enabled": bool(self.opt.supcon.enabled),
+                "weight": float(self.opt.supcon.weight),
+                "start_step": int(self.opt.supcon.start_step),
+                "ramp_steps": int(self.opt.supcon.ramp_steps),
+                "temperature": float(self.opt.supcon.temperature),
+                "text_mode": str(self.opt.supcon.text_mode),
+                "writers_per_batch": int(self.opt.supcon.writers_per_batch),
+            },
             "alphabet": "spisgan_iam",
         }, path)
         return path
@@ -121,6 +134,13 @@ class AdversarialModel(BaseModel):
         self.ctc_loss = CTCLoss(zero_infinity=True, reduction="mean")
         self.classify_loss = CrossEntropyLoss()
         self.style_reconstruction = bool(opt.training.style_reconstruction)
+        self.supcon_enabled = bool(opt.supcon.enabled)
+        self.supcon_weight = float(opt.supcon.weight)
+        self.supcon_start_step = int(opt.supcon.start_step)
+        self.supcon_ramp_steps = int(opt.supcon.ramp_steps)
+        self.supcon_temperature = float(opt.supcon.temperature)
+        self.supcon_text_mode = str(opt.supcon.text_mode)
+        self.supcon_writers_per_batch = int(opt.supcon.writers_per_batch)
         self.preview_every_steps = int(opt.training.preview_every_steps)
         self.preview_items = int(opt.training.preview_items)
         self.max_hours = float(opt.training.max_hours)
@@ -130,6 +150,18 @@ class AdversarialModel(BaseModel):
             raise ValueError("training.preview_items must be positive")
         if self.max_hours < 0:
             raise ValueError("training.max_hours must be non-negative")
+        if self.supcon_weight < 0:
+            raise ValueError("supcon.weight must be non-negative")
+        if self.supcon_start_step < 1 or self.supcon_ramp_steps < 0:
+            raise ValueError("supcon.start_step must be >= 1 and ramp_steps non-negative")
+        if self.supcon_temperature <= 0:
+            raise ValueError("supcon.temperature must be positive")
+        if self.supcon_text_mode not in {"shared", "per_item"}:
+            raise ValueError("supcon.text_mode must be 'shared' or 'per_item'")
+        if (self.supcon_enabled
+                and int(opt.training.batch_size) != 2 * self.supcon_writers_per_batch):
+            raise ValueError(
+                "SupCon requires training.batch_size == 2 * supcon.writers_per_batch")
 
     def _random_labels(self, batch_size: int):
         indices = torch.randint(len(self.lexicon), (batch_size,), device=self.device)
@@ -146,6 +178,22 @@ class AdversarialModel(BaseModel):
 
     def _generate(self, latent, labels, label_lens):
         return self.models.G(latent, labels, label_lens)
+
+    def _supcon_loss(self, images, image_lens, writers, labels, label_lens):
+        """Generated-style SupCon branch from HiGAN-Contrastive."""
+        reference_style = self.models.E(
+            images, image_lens, self.models.W.cnn_backbone, vae_mode=False)
+        if self.supcon_text_mode == "shared":
+            labels = labels[:1].expand(len(images), -1).contiguous()
+            label_lens = label_lens[:1].expand(len(images)).contiguous()
+        shared_noise = torch.randn((1, 32), device=self.device).expand(len(images), -1)
+        generated = self._generate(
+            torch.cat((shared_noise, reference_style), dim=1), labels, label_lens)
+        generated_style = self.models.E(
+            generated, label_lens * int(self.opt.char_width),
+            self.models.W.cnn_backbone, vae_mode=False)
+        return supervised_contrastive_loss(
+            generated_style, writers, self.supcon_temperature)
 
     @torch.inference_mode()
     def save_training_preview(self, batch, epoch: int, global_step: int) -> Path:
@@ -203,6 +251,15 @@ class AdversarialModel(BaseModel):
                 "frequency": {
                     "padding_mode": str(self.opt.frequency.padding_mode),
                 },
+                "supcon": {
+                    "enabled": self.supcon_enabled,
+                    "weight": self.supcon_weight,
+                    "effective_weight": supcon_weight_at_step(
+                        max(1, int(global_step)), self.supcon_weight,
+                        self.supcon_start_step, self.supcon_ramp_steps)
+                    if self.supcon_enabled else 0.0,
+                    "text_mode": self.supcon_text_mode,
+                },
                 "random_style": {
                     "definition": "One shared 128-D N(0,I) latent for every row.",
                     "z": random_z_single[0].float().cpu().tolist(),
@@ -235,11 +292,29 @@ class AdversarialModel(BaseModel):
         train_dataset = SpiSGANHDF5Dataset(self.dataset_root, "train")
         use_pinned_memory = self.device.type == "cuda"
         num_workers = int(opt.training.num_workers)
-        loader = DataLoader(train_dataset, batch_size=opt.training.batch_size, shuffle=True,
-                            drop_last=True, num_workers=num_workers,
-                            pin_memory=use_pinned_memory,
-                            persistent_workers=num_workers > 0,
-                            collate_fn=collate_words)
+        pair_sampler = None
+        loader_kwargs = {
+            "num_workers": num_workers,
+            "pin_memory": use_pinned_memory,
+            "persistent_workers": num_workers > 0,
+            "collate_fn": collate_words,
+        }
+        if self.supcon_enabled:
+            pair_sampler = WriterPairBatchSampler(
+                train_dataset.wids, self.supcon_writers_per_batch, int(opt.seed))
+            loader = DataLoader(
+                train_dataset, batch_sampler=pair_sampler, **loader_kwargs)
+            self.print(
+                "SupCon enabled: "
+                f"weight={self.supcon_weight:g}, start_step={self.supcon_start_step}, "
+                f"ramp_steps={self.supcon_ramp_steps}, "
+                f"temperature={self.supcon_temperature:g}, "
+                f"text_mode={self.supcon_text_mode}")
+        else:
+            loader = DataLoader(
+                train_dataset, batch_size=opt.training.batch_size, shuffle=True,
+                drop_last=True, **loader_kwargs)
+            self.print("SupCon disabled; using the baseline shuffled DataLoader")
         optimizers = Munch(
             G=torch.optim.Adam(chain(self.models.G.parameters(), self.models.E.parameters()),
                                lr=opt.training.lr,
@@ -252,7 +327,8 @@ class AdversarialModel(BaseModel):
         meters = AverageMeterManager([
             "adv_loss", "fake_disc_loss", "real_disc_loss", "info_loss",
             "fake_ctc_loss", "real_ctc_loss", "fake_wid_loss", "real_wid_loss",
-            "kl_loss", "gp_ctc", "gp_info", "gp_wid",
+            "kl_loss", "gp_ctc", "gp_info", "gp_wid", "supcon_loss",
+            "supcon_weight",
         ])
         iteration = 0
         started_at = time.monotonic()
@@ -260,6 +336,8 @@ class AdversarialModel(BaseModel):
         if self.max_hours > 0:
             self.print(f"Training time limit: {self.max_hours:.2f} hours")
         for epoch in range(1, int(opt.training.epochs) + 1):
+            if pair_sampler is not None:
+                pair_sampler.set_epoch(epoch - 1)
             for batch_index, batch in enumerate(loader):
                 images, image_lens, labels, label_lens, writers, _ = batch[:6]
                 real = images.to(self.device, non_blocking=use_pinned_memory)
@@ -341,8 +419,19 @@ class AdversarialModel(BaseModel):
                         info_loss = adv_loss.new_zeros(())
                         gp_info = adv_loss.new_zeros(())
 
+                    effective_supcon_weight = (
+                        supcon_weight_at_step(
+                            iteration + 1, self.supcon_weight,
+                            self.supcon_start_step, self.supcon_ramp_steps)
+                        if self.supcon_enabled else 0.0)
+                    supcon_loss = optional_supcon_loss(
+                        effective_supcon_weight, adv_loss,
+                        lambda: self._supcon_loss(
+                            real, real_lens, writers, fake_labels, fake_label_lens))
+
                     generator_loss = (2 * adv_loss + gp_ctc * fake_ctc_loss
-                                      + gp_wid * fake_wid_loss + opt.training.lambda_kl * kld)
+                                      + gp_wid * fake_wid_loss + opt.training.lambda_kl * kld
+                                      + effective_supcon_weight * supcon_loss)
                     if self.style_reconstruction:
                         generator_loss = generator_loss + gp_info * info_loss
                     generator_loss.backward()
@@ -350,8 +439,10 @@ class AdversarialModel(BaseModel):
                     for key, value in (("adv_loss", adv_loss), ("fake_ctc_loss", fake_ctc_loss),
                                        ("fake_wid_loss", fake_wid_loss), ("kl_loss", kld),
                                        ("info_loss", info_loss), ("gp_ctc", gp_ctc),
-                                       ("gp_wid", gp_wid), ("gp_info", gp_info)):
+                                       ("gp_wid", gp_wid), ("gp_info", gp_info),
+                                       ("supcon_loss", supcon_loss)):
                         meters.update(key, float(value.detach()))
+                    meters.update("supcon_weight", effective_supcon_weight)
 
                 if iteration % int(opt.training.print_iter_val) == 0:
                     values = meters.eval_all()
